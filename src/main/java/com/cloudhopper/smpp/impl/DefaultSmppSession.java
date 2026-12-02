@@ -567,7 +567,7 @@ public class DefaultSmppSession implements SmppServerSession, SmppSessionChannel
 
     /**
      * Asynchronously sends a PDU and does not wait for a response PDU.
-     * This method will wait for the PDU to be written to the underlying channel.
+     * Outside the channel event loop this method waits for the write to complete.
      * @param pdu The PDU to send (can be either a response or request)
      * @throws RecoverablePduException
      * @throws UnrecoverablePduException
@@ -576,6 +576,16 @@ public class DefaultSmppSession implements SmppServerSession, SmppSessionChannel
      */
     @Override
     public void sendResponsePdu(PduResponse pdu) throws RecoverablePduException, UnrecoverablePduException, SmppChannelException, InterruptedException {
+        finishResponseWrite(pdu, writeResponsePdu(pdu), -1);
+    }
+
+    @Override
+    public void sendResponsePdu(PduResponse pdu, long processingStartTime) throws RecoverablePduException, UnrecoverablePduException, SmppChannelException, InterruptedException {
+        countSendResponsePduProcessingTime(pdu, System.currentTimeMillis() - processingStartTime);
+        finishResponseWrite(pdu, writeResponsePdu(pdu), processingStartTime);
+    }
+
+    private ChannelFuture writeResponsePdu(PduResponse pdu) throws RecoverablePduException, UnrecoverablePduException {
         // assign the next PDU sequence # if its not yet assigned
         if (!pdu.hasSequenceNumberAssigned()) {
             pdu.setSequenceNumber(this.sequenceNumber.next());
@@ -584,7 +594,7 @@ public class DefaultSmppSession implements SmppServerSession, SmppSessionChannel
         if(this.sessionHandler instanceof SmppSessionListener) {
             if(!((SmppSessionListener)this.sessionHandler).firePduDispatch(pdu)) {
                 logger.info("{}dispatched response PDU discarded: {}", pduLogContext, pdu);
-                return;
+                return channel.newSucceededFuture();
             }
         }
 
@@ -597,29 +607,37 @@ public class DefaultSmppSession implements SmppServerSession, SmppSessionChannel
             logger.info("{}send PDU: {}", pduLogContext, pdu);
         }
 
-        // write the pdu out & wait timeout amount of time
-        ChannelFuture channelFuture = this.channel.writeAndFlush(buffer);
-        if(configuration.getWriteTimeout() > 0){
-            if(!channelFuture.await(configuration.getWriteTimeout()))
-                throw new SmppChannelException(channelFuture.cause() != null ? channelFuture.cause().getMessage()
-                        : "ChannelFuture failed without cause.", channelFuture.cause());
-        } else {
-            channelFuture.await();
-        }
-
-        // check if the write was a success
-        if (!channelFuture.isSuccess()) {
-            // the write failed, make sure to throw an exception
-            throw new SmppChannelException(channelFuture.cause() != null ? channelFuture.cause().getMessage()
-                    : "ChannelFuture failed without cause.", channelFuture.cause());
-        }
+        return channel.writeAndFlush(buffer);
     }
 
-    @Override
-    public void sendResponsePdu(PduResponse responsePdu, long processingStartTime) throws RecoverablePduException, UnrecoverablePduException, SmppChannelException, InterruptedException {
-        countSendResponsePduProcessingTime(responsePdu, System.currentTimeMillis() - processingStartTime);
-        sendResponsePdu(responsePdu);
-        countSendResponsePduResponseTime(responsePdu, System.currentTimeMillis() - processingStartTime);
+    private void finishResponseWrite(PduResponse pdu, ChannelFuture write, long processingStartTime) throws SmppChannelException, InterruptedException {
+        if (!write.isDone() && channel.eventLoop().inEventLoop()) {
+            write.addListener(completed -> {
+                if (!completed.isSuccess()) {
+                    logger.error("{}Failed to write response PDU: {}", pduLogContext, pdu, completed.cause());
+                    if (pdu == preparedBindResponse) {
+                        channel.close();
+                    }
+                } else if (processingStartTime >= 0) {
+                    countSendResponsePduResponseTime(pdu, System.currentTimeMillis() - processingStartTime);
+                }
+            });
+            return;
+        }
+
+        if (configuration.getWriteTimeout() > 0) {
+            if (!write.await(configuration.getWriteTimeout())) {
+                throw new SmppChannelException("Timed out writing response PDU");
+            }
+        } else {
+            write.await();
+        }
+        if (!write.isSuccess()) {
+            throw new SmppChannelException("Failed to write response PDU", write.cause());
+        }
+        if (processingStartTime >= 0) {
+            countSendResponsePduResponseTime(pdu, System.currentTimeMillis() - processingStartTime);
+        }
     }
 
     @Override

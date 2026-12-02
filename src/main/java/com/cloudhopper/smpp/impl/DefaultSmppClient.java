@@ -25,6 +25,7 @@ import com.cloudhopper.smpp.SmppClient;
 import com.cloudhopper.smpp.SmppSession;
 import com.cloudhopper.smpp.SmppSessionConfiguration;
 import com.cloudhopper.smpp.SmppSessionHandler;
+import com.cloudhopper.smpp.SmppSocketTransport;
 import com.cloudhopper.smpp.channel.SmppChannelConstants;
 import com.cloudhopper.smpp.channel.SmppClientConnector;
 import com.cloudhopper.smpp.channel.SmppSessionLogger;
@@ -47,18 +48,17 @@ import com.cloudhopper.smpp.type.SmppTimeoutException;
 import com.cloudhopper.smpp.type.UnrecoverablePduException;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelFactory;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.ConnectTimeoutException;
 import io.netty.channel.EventLoopGroup;
-import io.netty.channel.IoEventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
-import io.netty.channel.epoll.EpollIoHandler;
 import io.netty.channel.epoll.EpollSocketChannel;
 import io.netty.channel.group.ChannelGroup;
 import io.netty.channel.group.DefaultChannelGroup;
-import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.nio.NioSocketChannel;
+import io.netty.channel.uring.IoUringSocketChannel;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.timeout.WriteTimeoutHandler;
 import io.netty.util.concurrent.DefaultThreadFactory;
@@ -94,7 +94,15 @@ public class DefaultSmppClient implements SmppClient {
      * An Executors.newCachedDaemonThreadPool will be used for IO worker threads.
      */
     public DefaultSmppClient() {
-        this(new MultiThreadIoEventLoopGroup(0, new DefaultThreadFactory(SmppClient.class, true), NioIoHandler.newFactory()));
+        this(defaultWorkerGroup(SmppSocketTransport.automatic()));
+    }
+
+    public static DefaultSmppClient withTransport(SmppSocketTransport transport) {
+        return new DefaultSmppClient(defaultWorkerGroup(transport));
+    }
+
+    private static EventLoopGroup defaultWorkerGroup(SmppSocketTransport transport) {
+        return new MultiThreadIoEventLoopGroup(0, new DefaultThreadFactory(SmppClient.class, true), transport.newIoHandlerFactory());
     }
 
     /**
@@ -122,16 +130,21 @@ public class DefaultSmppClient implements SmppClient {
      *                        be disabled.
      */
     public DefaultSmppClient(EventLoopGroup workerGroup, ScheduledExecutorService monitorExecutor) {
+        this(workerGroup, monitorExecutor, switch (SmppSocketTransport.forGroup(workerGroup)) {
+            case IO_URING -> IoUringSocketChannel::new;
+            case EPOLL -> EpollSocketChannel::new;
+            case NIO -> NioSocketChannel::new;
+        });
+    }
+
+    public DefaultSmppClient(EventLoopGroup workerGroup, ScheduledExecutorService monitorExecutor,
+                             ChannelFactory<? extends Channel> channelFactory) {
         //The doc says about GlobalEventExecutor: Please note it is not scalable to schedule large number of tasks to this executor; use a dedicated executor.
         this.channels = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
         this.workerGroup = workerGroup;
         this.clientBootstrap = new Bootstrap();
         this.clientBootstrap.group(this.workerGroup);
-        if (this.workerGroup instanceof IoEventLoopGroup ioGroup && ioGroup.isIoType(EpollIoHandler.class)) {
-            this.clientBootstrap.channel(EpollSocketChannel.class);
-        } else {
-            this.clientBootstrap.channel(NioSocketChannel.class);
-        }
+        this.clientBootstrap.channelFactory(channelFactory);
         // we use the same default pipeline for all new channels - no need for a factory
         this.clientConnector = new SmppClientConnector(this.channels);
         //@trustin: You don't need to use a ChannelInitializer in this case, because all it does is to replace itself with the clientConnector.

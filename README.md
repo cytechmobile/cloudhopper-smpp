@@ -4,6 +4,21 @@ Cloudhopper SMPP (forked from Twitter)
 [![Build Status](https://travis-ci.org/cytechmobile/cloudhopper-smpp.svg?branch=master)](https://travis-ci.org/cytechmobile/cloudhopper-smpp)
 [![Release](https://jitpack.io/v/cytechmobile/cloudhopper-smpp.svg)](https://jitpack.io/#cytechmobile/cloudhopper-smpp)
 
+SMPP socket transport
+------------------------
+
+The default client and non-blocking server try io_uring, epoll and NIO in that order. You can pin the client and server independently.
+
+```java
+var client = DefaultSmppClient.withTransport(SmppSocketTransport.EPOLL);
+
+var configuration = new SmppServerConfiguration();
+configuration.setTransport(SmppSocketTransport.NIO);
+var server = new DefaultSmppServer(configuration, serverHandler);
+```
+
+The client shares its transport across its sessions. Constructors that receive event-loop groups use those groups.
+
 News
 ------------------------
 

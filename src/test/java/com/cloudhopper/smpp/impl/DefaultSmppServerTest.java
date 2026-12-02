@@ -28,6 +28,7 @@ import com.cloudhopper.smpp.*;
 import com.cloudhopper.smpp.pdu.BaseBind;
 import com.cloudhopper.smpp.pdu.BaseBindResp;
 import com.cloudhopper.smpp.pdu.BindTransceiver;
+import com.cloudhopper.smpp.pdu.EnquireLinkResp;
 import com.cloudhopper.smpp.tlv.Tlv;
 import com.cloudhopper.smpp.type.SmppBindException;
 import com.cloudhopper.smpp.type.SmppChannelException;
@@ -37,6 +38,12 @@ import io.netty.buffer.ByteBufUtil;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.epoll.Epoll;
 import io.netty.channel.epoll.EpollIoHandler;
+import io.netty.channel.epoll.EpollSocketChannel;
+import io.netty.channel.socket.nio.NioSocketChannel;
+import io.netty.channel.uring.IoUring;
+import io.netty.channel.uring.IoUringIoHandler;
+import io.netty.channel.uring.IoUringServerSocketChannel;
+import io.netty.channel.uring.IoUringSocketChannel;
 import org.junit.Assume;
 import org.junit.Assert;
 import org.junit.Test;
@@ -47,6 +54,7 @@ import java.io.DataInputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
+import java.util.concurrent.TimeUnit;
 
 // my imports
 
@@ -127,6 +135,40 @@ public class DefaultSmppServerTest {
     }
 
     @Test
+    public void defaultConstructorsUseConfiguredTransportOnBothEnds() throws Exception {
+        var expectedChannel = switch (SmppSocketTransport.automatic()) {
+            case IO_URING -> IoUringSocketChannel.class;
+            case EPOLL -> EpollSocketChannel.class;
+            case NIO -> NioSocketChannel.class;
+        };
+        assertBindChannels(createSmppServer(), new DefaultSmppClient(), expectedChannel);
+    }
+
+    @Test
+    public void configureTransportPerClientAndServer() throws Exception {
+        var configuration = createSmppServerConfiguration();
+        configuration.setTransport(SmppSocketTransport.NIO);
+        assertBindChannels(new DefaultSmppServer(configuration, serverHandler),
+                DefaultSmppClient.withTransport(SmppSocketTransport.NIO), NioSocketChannel.class);
+    }
+
+    private void assertBindChannels(DefaultSmppServer server, DefaultSmppClient client, Class<?> expectedChannel) throws Exception {
+        try {
+            server.start();
+            var config = createDefaultConfiguration();
+            config.setConnectTimeout(5000);
+            config.setBindTimeout(5000);
+            var session = (DefaultSmppSession) client.bind(config);
+            Assert.assertEquals(expectedChannel, session.getChannel().getClass());
+            Assert.assertEquals(expectedChannel, server.getChannels().iterator().next().getClass());
+            session.destroy();
+        } finally {
+            client.destroy(0, 1000);
+            server.destroy(0, 1000);
+        }
+    }
+
+    @Test
     public void bindWithGenericEpollGroups() throws Exception {
         Assume.assumeTrue(Epoll.isAvailable());
         var factory = EpollIoHandler.newFactory();
@@ -142,6 +184,41 @@ public class DefaultSmppServerTest {
             var session = client.bind(config);
             Assert.assertTrue(session.isBound());
             session.destroy();
+        } finally {
+            client.destroy();
+            server.destroy();
+        }
+    }
+
+    @Test
+    public void bindWithCallerSuppliedIoUringChannels() throws Exception {
+        Assume.assumeTrue(IoUring.isAvailable());
+        var handler = IoUringIoHandler.newFactory();
+        var boss = new MultiThreadIoEventLoopGroup(1, handler);
+        var worker = new MultiThreadIoEventLoopGroup(1, handler);
+        var server = new DefaultSmppServer(createSmppServerConfiguration(), serverHandler, null, boss, worker,
+                IoUringServerSocketChannel::new);
+        var client = new DefaultSmppClient(new MultiThreadIoEventLoopGroup(1, handler), null, IoUringSocketChannel::new);
+        try {
+            server.start();
+            var config = createDefaultConfiguration();
+            config.setConnectTimeout(5000);
+            config.setBindTimeout(5000);
+            var session = (DefaultSmppSession) client.bind(config);
+            Assert.assertTrue(session.getChannel() instanceof IoUringSocketChannel);
+            Assert.assertTrue(server.getChannels().iterator().next() instanceof IoUringSocketChannel);
+            var serverSession = (DefaultSmppSession) serverHandler.sessions.iterator().next();
+            var sent = serverSession.getChannel().eventLoop().submit(() -> {
+                var response = new EnquireLinkResp();
+                response.setSequenceNumber(12345);
+                serverSession.sendResponsePdu(response);
+                return true;
+            });
+            Assert.assertTrue(sent.get(5, TimeUnit.SECONDS));
+            session.destroy();
+            config.setPassword("invalid");
+            var rejection = Assert.assertThrows(SmppBindException.class, () -> client.bind(config));
+            Assert.assertEquals(SmppConstants.STATUS_INVPASWD, rejection.getBindResponse().getCommandStatus());
         } finally {
             client.destroy();
             server.destroy();
