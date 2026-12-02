@@ -34,7 +34,6 @@ import com.cloudhopper.smpp.pdu.EnquireLinkResp;
 import com.cloudhopper.smpp.pdu.Pdu;
 import com.cloudhopper.smpp.pdu.PduResponse;
 import com.cloudhopper.smpp.type.LoggingOptions;
-import com.cloudhopper.smpp.type.SmppChannelException;
 import com.cloudhopper.smpp.type.SmppProcessingException;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
@@ -93,9 +92,8 @@ public class UnboundSmppSession implements SmppSessionChannelListener {
                 logger.warn("{}Bind request rejected or failed for connection [{}] with error [{}]", logContext, channelName, e.getMessage());
                 // create a failed bind response and send back to connection
                 BaseBindResp bindResponse = server.createBindResponse(bindRequest, e.getErrorCode());
-                this.sendResponsePdu(bindResponse);
-                // cancel the timer task & close connection
-                closeChannelAndCancelTimer();
+                channel.config().setAutoRead(false);
+                writeResponsePdu(bindResponse).addListener(done -> closeChannelAndCancelTimer());
                 return;
             }
 
@@ -113,9 +111,8 @@ public class UnboundSmppSession implements SmppSessionChannelListener {
                 logger.warn("{}Bind request was approved, but createSession failed for connection [{}] with error [{}]", logContext, channelName, e.getMessage());
                 // create a failed bind response and send back to connection
                 BaseBindResp bindResponse = server.createBindResponse(bindRequest, e.getErrorCode());
-                this.sendResponsePdu(bindResponse);
-                // cancel the timer task & close connection
-                closeChannelAndCancelTimer();
+                channel.config().setAutoRead(false);
+                writeResponsePdu(bindResponse).addListener(done -> closeChannelAndCancelTimer());
                 return;
             }
             return;
@@ -204,26 +201,27 @@ public class UnboundSmppSession implements SmppSessionChannelListener {
     }
 
     public void sendResponsePdu(PduResponse pdu) {
-        String logContext = pduLogContext();
-        try {
-            // encode the pdu into a buffer
-            ByteBuf buffer = server.getTranscoder().encode(pdu);
-
-            // always log the PDU
-            logger.info("{}send PDU: {}", logContext, pdu);
-
-            // write the pdu out & wait till its written
-            ChannelFuture channelFuture = this.channel.writeAndFlush(buffer).await();
-
-            // check if the write was a success
-            if (!channelFuture.isSuccess()) {
-                // the write failed, make sure to throw an exception
-		if (channelFuture.cause() != null) throw new SmppChannelException(channelFuture.cause().getMessage(), channelFuture.cause());
-		else throw new SmppChannelException("ChannelFuture failed without cause.");
-            }
-        } catch (Exception e) {
-            logger.error("{}Fatal exception thrown while attempting to send response PDU: {}", logContext, e.getMessage());
+        ChannelFuture write = writeResponsePdu(pdu);
+        if (!channel.eventLoop().inEventLoop()) {
+            write.awaitUninterruptibly();
         }
+    }
+
+    private ChannelFuture writeResponsePdu(PduResponse pdu) {
+        String logContext = pduLogContext();
+        ChannelFuture write;
+        try {
+            ByteBuf buffer = server.getTranscoder().encode(pdu);
+            logger.info("{}send PDU: {}", logContext, pdu);
+            write = channel.writeAndFlush(buffer);
+        } catch (Exception e) {
+            write = channel.newFailedFuture(e);
+        }
+        return write.addListener(done -> {
+            if (!done.isSuccess()) {
+                logger.error("{}Failed to write response PDU: {}", logContext, pdu, done.cause());
+            }
+        });
     }
 
     /**

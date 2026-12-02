@@ -26,6 +26,7 @@ import com.cloudhopper.smpp.SmppServerConfiguration;
 import com.cloudhopper.smpp.SmppServerHandler;
 import com.cloudhopper.smpp.SmppSession;
 import com.cloudhopper.smpp.SmppSessionConfiguration;
+import com.cloudhopper.smpp.SmppSocketTransport;
 import com.cloudhopper.smpp.channel.ChannelUtil;
 import com.cloudhopper.smpp.channel.SmppChannelConstants;
 import com.cloudhopper.smpp.channel.SmppServerConnector;
@@ -44,22 +45,23 @@ import com.cloudhopper.smpp.type.SmppProcessingException;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelException;
+import io.netty.channel.ChannelFactory;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
-import io.netty.channel.IoEventLoopGroup;
+import io.netty.channel.IoHandlerFactory;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
-import io.netty.channel.epoll.EpollIoHandler;
+import io.netty.channel.ServerChannel;
 import io.netty.channel.epoll.EpollServerSocketChannel;
 import io.netty.channel.group.ChannelGroup;
 import io.netty.channel.group.DefaultChannelGroup;
-import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.channel.socket.oio.OioServerSocketChannel;
+import io.netty.channel.uring.IoUringServerSocketChannel;
 import io.netty.handler.codec.haproxy.HAProxyMessage;
 import io.netty.handler.codec.haproxy.HAProxyMessageDecoder;
 import io.netty.handler.timeout.WriteTimeoutHandler;
@@ -110,7 +112,12 @@ public class DefaultSmppServer implements SmppServer, DefaultSmppServerMXBean {
      *      and creating/destroying sessions.
      */
     public DefaultSmppServer(SmppServerConfiguration configuration, SmppServerHandler serverHandler) {
-        this(configuration, serverHandler, null, new MultiThreadIoEventLoopGroup(NioIoHandler.newFactory()), new MultiThreadIoEventLoopGroup(NioIoHandler.newFactory()));
+        this(configuration, serverHandler, (configuration.isNonBlockingSocketsEnabled()
+                ? configuration.getTransport() : SmppSocketTransport.NIO).newIoHandlerFactory());
+    }
+
+    private DefaultSmppServer(SmppServerConfiguration configuration, SmppServerHandler serverHandler, IoHandlerFactory handler) {
+        this(configuration, serverHandler, null, new MultiThreadIoEventLoopGroup(handler), new MultiThreadIoEventLoopGroup(handler));
     }
 
     /**
@@ -130,6 +137,21 @@ public class DefaultSmppServer implements SmppServer, DefaultSmppServerMXBean {
     public DefaultSmppServer(final SmppServerConfiguration configuration, SmppServerHandler serverHandler,
                              ScheduledExecutorService monitorExecutor, EventLoopGroup bossGroup,
                              EventLoopGroup workerGroup) {
+        this(configuration, serverHandler, monitorExecutor, bossGroup, workerGroup,
+                defaultChannelFactory(configuration, bossGroup));
+    }
+
+    private static ChannelFactory<? extends ServerChannel> defaultChannelFactory(SmppServerConfiguration configuration, EventLoopGroup bossGroup) {
+        return switch (SmppSocketTransport.forGroup(bossGroup)) {
+            case IO_URING -> IoUringServerSocketChannel::new;
+            case EPOLL -> EpollServerSocketChannel::new;
+            case NIO -> configuration.isNonBlockingSocketsEnabled() ? NioServerSocketChannel::new : OioServerSocketChannel::new;
+        };
+    }
+
+    public DefaultSmppServer(SmppServerConfiguration configuration, SmppServerHandler serverHandler,
+                             ScheduledExecutorService monitorExecutor, EventLoopGroup bossGroup, EventLoopGroup workerGroup,
+                             ChannelFactory<? extends ServerChannel> channelFactory) {
         this.configuration = configuration;
         // the same group we'll put every server channel
 
@@ -142,14 +164,7 @@ public class DefaultSmppServer implements SmppServer, DefaultSmppServerMXBean {
         // tie the server bootstrap to this server socket channel factory
         this.serverBootstrap = new ServerBootstrap();
 
-        // a factory for creating channels (connections)
-        if (bossGroup instanceof IoEventLoopGroup ioGroup && ioGroup.isIoType(EpollIoHandler.class)) {
-            this.serverBootstrap.channel(EpollServerSocketChannel.class);
-        } else if (configuration.isNonBlockingSocketsEnabled()) {
-            this.serverBootstrap.channel(NioServerSocketChannel.class);
-        } else {
-            this.serverBootstrap.channel(OioServerSocketChannel.class);
-        }
+        this.serverBootstrap.channelFactory(channelFactory);
 
         this.bossGroup = bossGroup;
         this.workerGroup = workerGroup;

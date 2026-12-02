@@ -318,7 +318,7 @@ public interface SmppSession {
     /**
      * Main underlying method for sending a response PDU to the remote endpoint.
      * The PDU will be converted into a sequence of bytes by the underlying transcoder.
-     * Writes the bytes out to the socket/channel.
+     * On the channel event loop, pending writes complete asynchronously. Other callers wait for completion.
      * @param response The response PDU to send
      * @throws RecoverablePduException Thrown when a recoverable PDU error occurs.
      *      A recoverable PDU error includes the partially decoded PDU in order

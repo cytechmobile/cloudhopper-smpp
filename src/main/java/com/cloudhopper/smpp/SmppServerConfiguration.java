@@ -48,6 +48,7 @@ public class SmppServerConfiguration extends SmppConnectionConfiguration {
     // data from sockets and the thread things will be processed under
     private int maxConnectionSize;
     private boolean nonBlockingSocketsEnabled;
+    private SmppSocketTransport transport;
     private boolean reuseAddress;
     // jmx options
     private boolean jmxEnabled;
@@ -100,6 +101,14 @@ public class SmppServerConfiguration extends SmppConnectionConfiguration {
 
     public void setReuseAddress(boolean reuseAddress) {
         this.reuseAddress = reuseAddress;
+    }
+
+    public SmppSocketTransport getTransport() {
+        return transport == null ? SmppSocketTransport.automatic() : transport;
+    }
+
+    public void setTransport(SmppSocketTransport transport) {
+        this.transport = transport;
     }
 
     public boolean isNonBlockingSocketsEnabled() {
