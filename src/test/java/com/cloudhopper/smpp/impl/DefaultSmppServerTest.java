@@ -34,6 +34,10 @@ import com.cloudhopper.smpp.type.SmppChannelException;
 import com.cloudhopper.smpp.type.SmppProcessingException;
 import com.cloudhopper.smpp.type.SmppTimeoutException;
 import io.netty.buffer.ByteBufUtil;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.epoll.Epoll;
+import io.netty.channel.epoll.EpollIoHandler;
+import org.junit.Assume;
 import org.junit.Assert;
 import org.junit.Test;
 import org.slf4j.Logger;
@@ -119,6 +123,28 @@ public class DefaultSmppServerTest {
         public void sessionDestroyed(Long sessionId, SmppServerSession session) {
 	    logger.debug("Session destroyed {}", sessionId);
             sessions.remove(session);
+        }
+    }
+
+    @Test
+    public void bindWithGenericEpollGroups() throws Exception {
+        Assume.assumeTrue(Epoll.isAvailable());
+        var factory = EpollIoHandler.newFactory();
+        var boss = new MultiThreadIoEventLoopGroup(1, factory);
+        var worker = new MultiThreadIoEventLoopGroup(1, factory);
+        var server = new DefaultSmppServer(createSmppServerConfiguration(), serverHandler, null, boss, worker);
+        var client = new DefaultSmppClient(new MultiThreadIoEventLoopGroup(1, factory));
+        try {
+            server.start();
+            var config = createDefaultConfiguration();
+            config.setConnectTimeout(5000);
+            config.setBindTimeout(5000);
+            var session = client.bind(config);
+            Assert.assertTrue(session.isBound());
+            session.destroy();
+        } finally {
+            client.destroy();
+            server.destroy();
         }
     }
 

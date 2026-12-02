@@ -51,11 +51,13 @@ import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.ConnectTimeoutException;
 import io.netty.channel.EventLoopGroup;
-import io.netty.channel.epoll.EpollEventLoopGroup;
+import io.netty.channel.IoEventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.epoll.EpollIoHandler;
 import io.netty.channel.epoll.EpollSocketChannel;
 import io.netty.channel.group.ChannelGroup;
 import io.netty.channel.group.DefaultChannelGroup;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.timeout.WriteTimeoutHandler;
@@ -92,8 +94,7 @@ public class DefaultSmppClient implements SmppClient {
      * An Executors.newCachedDaemonThreadPool will be used for IO worker threads.
      */
     public DefaultSmppClient() {
-        //@trustin: new NioEventLoopGroup() does not create daemon threads. You have to specify a ThreadFactory do to that. For example:
-        this(new NioEventLoopGroup(0, new DefaultThreadFactory(SmppClient.class, true)));
+        this(new MultiThreadIoEventLoopGroup(0, new DefaultThreadFactory(SmppClient.class, true), NioIoHandler.newFactory()));
     }
 
     /**
@@ -126,7 +127,7 @@ public class DefaultSmppClient implements SmppClient {
         this.workerGroup = workerGroup;
         this.clientBootstrap = new Bootstrap();
         this.clientBootstrap.group(this.workerGroup);
-        if (this.workerGroup instanceof EpollEventLoopGroup) {
+        if (this.workerGroup instanceof IoEventLoopGroup ioGroup && ioGroup.isIoType(EpollIoHandler.class)) {
             this.clientBootstrap.channel(EpollSocketChannel.class);
         } else {
             this.clientBootstrap.channel(NioSocketChannel.class);
